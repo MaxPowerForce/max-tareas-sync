@@ -1,0 +1,13 @@
+{
+  "name": "max-tareas-sync",
+  "private": true,
+  "type": "module",
+  "description": "Sincroniza Max Tareas (Firebase) con una tabla de Notion",
+  "scripts": {
+    "sync": "node sync.mjs",
+    "test": "node test.mjs"
+  },
+  "dependencies": {
+    "firebase-admin": "^13.0.0"
+  }
+}
