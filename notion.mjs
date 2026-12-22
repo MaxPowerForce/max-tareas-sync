@@ -1,8 +1,8 @@
 // Adaptador de la API de Notion (llamadas REST directas, sin librerías).
-// Usa la versión de API 2022-06-28, que Notion sigue admitiendo.
+// Usa la versión de API 2025-09-03 (tablas con "fuentes de datos").
 
 const API = 'https://api.notion.com/v1';
-const VERSION = '2022-06-28';
+const VERSION = '2025-09-03';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const keyOf = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 // Los nombres de opciones de Notion no pueden llevar comas y tienen máx. 100 caracteres.
@@ -74,13 +74,15 @@ export function buildProperties(patch, current, props, schema, resolved = {}) {
 export function createNotionClient({
   token,
   databaseId,
+  dataSourceId, // opcional: solo si la tabla tiene varias fuentes y no se elige sola
   props,
   fetchImpl = fetch,
   log = console.log,
   writeDelayMs = 350, // Notion admite ~3 peticiones por segundo
 }) {
   let schema = null;
-  let projectsDb = null;
+  let tasksSource = null; // id de la fuente de datos de las tareas
+  let projectsSource = null; // id de la fuente de datos de los proyectos
   let projectTitleProp = null;
   const projectNames = new Map(); // id -> nombre
   const projectIdByKey = new Map(); // nombre normalizado -> id
@@ -108,11 +110,11 @@ export function createNotionClient({
     }
   }
 
-  async function queryAll(dbId) {
+  async function queryAll(sourceId) {
     const out = [];
     let cursor;
     do {
-      const res = await api('POST', `/databases/${dbId}/query`, {
+      const res = await api('POST', `/data_sources/${sourceId}/query`, {
         page_size: 100,
         ...(cursor ? { start_cursor: cursor } : {}),
       });
@@ -124,9 +126,48 @@ export function createNotionClient({
     return out;
   }
 
+  /** Devuelve la fuente de datos de las tareas (su id y sus columnas). */
+  async function pickTasksSource() {
+    const hasColumns = (p) => p?.[props.title]?.type === 'title' && p?.[props.done]?.type === 'checkbox';
+    if (dataSourceId) {
+      const ds = await api('GET', `/data_sources/${dataSourceId}`);
+      return { id: dataSourceId, properties: ds.properties || {} };
+    }
+    let db;
+    try {
+      db = await api('GET', `/databases/${databaseId}`);
+    } catch (e) {
+      // Quizá lo que se ha pegado es el ID de la fuente de datos y no el de la tabla
+      try {
+        const ds = await api('GET', `/data_sources/${databaseId}`);
+        return { id: databaseId, properties: ds.properties || {} };
+      } catch {
+        throw e;
+      }
+    }
+    const sources = db.data_sources || [];
+    if (!sources.length) throw new Error('La tabla no tiene ninguna fuente de datos accesible para la conexión.');
+    const loaded = [];
+    for (const src of sources) {
+      const ds = await api('GET', `/data_sources/${src.id}`);
+      loaded.push({ id: src.id, name: src.name, properties: ds.properties || {} });
+    }
+    if (loaded.length === 1) return loaded[0];
+    const matches = loaded.filter((x) => hasColumns(x.properties));
+    if (matches.length === 1) {
+      log(`La tabla tiene ${loaded.length} fuentes de datos; se usa la que tiene las columnas de tareas.`);
+      return matches[0];
+    }
+    throw new Error(
+      `La tabla tiene varias fuentes de datos (${loaded.map((x) => `"${x.name}" ${x.id}`).join(', ')}) ` +
+        `y no puedo saber cuál es la de tareas. Guarda el ID correcto en el secreto NOTION_DATA_SOURCE_ID.`,
+    );
+  }
+
   async function loadSchema() {
-    const db = await api('GET', `/databases/${databaseId}`);
-    const p = db.properties || {};
+    const source = await pickTasksSource();
+    tasksSource = source.id;
+    const p = source.properties;
     const describe = () =>
       Object.entries(p)
         .map(([n, v]) => `"${n}" (${v.type})`)
@@ -161,14 +202,20 @@ export function createNotionClient({
     };
 
     if (schema.project) {
-      projectsDb = p[props.project].relation?.database_id || null;
       try {
-        const pdb = await api('GET', `/databases/${projectsDb}`);
-        projectTitleProp = Object.entries(pdb.properties || {}).find(([, v]) => v.type === 'title')?.[0];
+        const rel = p[props.project].relation || {};
+        projectsSource = rel.data_source_id || null;
+        if (!projectsSource && rel.database_id) {
+          const rdb = await api('GET', `/databases/${rel.database_id}`);
+          projectsSource = rdb.data_sources?.[0]?.id || null;
+        }
+        if (!projectsSource) throw new Error('sin fuente de datos de proyectos');
+        const pds = await api('GET', `/data_sources/${projectsSource}`);
+        projectTitleProp = Object.entries(pds.properties || {}).find(([, v]) => v.type === 'title')?.[0];
         if (!projectTitleProp) throw new Error('sin columna de título');
       } catch (e) {
         log(
-          'Aviso: no puedo leer la tabla de proyectos (¿la has compartido con la integración?). ' +
+          'Aviso: no puedo leer la tabla de proyectos (¿la has compartido con la conexión?). ' +
             'Los proyectos no se sincronizarán.',
         );
         schema.project = null;
@@ -179,7 +226,7 @@ export function createNotionClient({
   async function loadProjects() {
     projectNames.clear();
     projectIdByKey.clear();
-    for (const page of await queryAll(projectsDb)) {
+    for (const page of await queryAll(projectsSource)) {
       const name = (page.properties?.[projectTitleProp]?.title || []).map((x) => x.plain_text ?? '').join('');
       projectNames.set(page.id, name);
       if (name && !projectIdByKey.has(keyOf(name))) projectIdByKey.set(keyOf(name), page.id);
@@ -190,7 +237,7 @@ export function createNotionClient({
     const k = keyOf(name);
     if (projectIdByKey.has(k)) return projectIdByKey.get(k);
     const page = await api('POST', '/pages', {
-      parent: { database_id: projectsDb },
+      parent: { type: 'data_source_id', data_source_id: projectsSource },
       properties: { [projectTitleProp]: { title: [{ type: 'text', text: { content: name.slice(0, 2000) } }] } },
     });
     await sleep(writeDelayMs);
@@ -210,7 +257,7 @@ export function createNotionClient({
     async listTasks() {
       if (!schema) await loadSchema();
       if (schema.project) await loadProjects();
-      const pages = await queryAll(databaseId);
+      const pages = await queryAll(tasksSource);
       parsedCache.clear();
       const out = pages.map((pg) => parseTaskPage(pg, props, schema, projectNames));
       for (const t of out) parsedCache.set(t.id, t);
@@ -229,13 +276,21 @@ export function createNotionClient({
     async createTask(fields) {
       const projectId = schema.project && fields.project ? await ensureProjectPage(fields.project) : '';
       const properties = buildProperties(fields, null, props, schema, { projectId });
-      const page = await api('POST', '/pages', { parent: { database_id: databaseId }, properties });
+      const page = await api('POST', '/pages', {
+        parent: { type: 'data_source_id', data_source_id: tasksSource },
+        properties,
+      });
       await sleep(writeDelayMs);
       return page.id;
     },
 
     async archive(pageId) {
-      await api('PATCH', `/pages/${pageId}`, { archived: true });
+      try {
+        await api('PATCH', `/pages/${pageId}`, { in_trash: true });
+      } catch (e) {
+        if (!String(e.message).includes('-> 400')) throw e;
+        await api('PATCH', `/pages/${pageId}`, { archived: true }); // versiones antiguas
+      }
       await sleep(writeDelayMs);
     },
   };
