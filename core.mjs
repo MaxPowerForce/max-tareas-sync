@@ -12,7 +12,10 @@
 // público los puede ver cualquiera).
 
 const collapse = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
-const key = (s) => collapse(s).toLowerCase();
+// Clave para emparejar títulos: sin diferencias de Unicode, caracteres invisibles,
+// espacios de más ni mayúsculas.
+const INVISIBLE = /[\u200b-\u200d\u2060\ufeff\ufe0e\ufe0f]/g;
+const key = (s) => collapse(String(s ?? '').normalize('NFC').replace(INVISIBLE, '')).toLowerCase();
 
 export const FIELDS = ['title', 'done', 'important', 'myDay', 'category', 'place', 'project'];
 
@@ -40,6 +43,17 @@ export function appNormalized(task, maps, today) {
     place: maps.optionName.get(task.placeId) || '',
     project: maps.projectName.get(task.projectId) || '',
   };
+}
+
+/**
+ * Notion admite varias categorías/lugares por tarea y la app solo una. Si el valor
+ * de la app está entre los de Notion (aunque no sea el primero), no es una diferencia.
+ */
+function canon(a, page) {
+  const out = { ...a };
+  if (a.category && (page.categoriesAll || []).includes(a.category)) out.category = page.category;
+  if (a.place && (page.placesAll || []).includes(a.place)) out.place = page.place;
+  return out;
 }
 
 const sameBase = (a, b) => FIELDS.every((f) => normFields(a ?? {})[f] === normFields(b ?? {})[f]);
@@ -95,6 +109,38 @@ function pairUnmapped(pages, tasks) {
       }
     }
   }
+  // Segunda pasada: tareas que han cambiado de título (o no coinciden) pero se crearon
+  // a la vez. Se corrige la diferencia horaria que se ve en las ya emparejadas y solo
+  // se aceptan parejas "mutuas" y muy cercanas en el tiempo.
+  const leftoverPages = pages.filter((p) => !usedPages.has(p.id));
+  const leftoverTasks = tasks.filter((t) => !usedTasks.has(t.id));
+  if (pairs.length >= 10 && leftoverPages.length && leftoverTasks.length) {
+    const diffs = pairs.map(([p, t]) => t.createdAt - p.createdTime).sort((a, b) => a - b);
+    const offset = diffs[Math.floor(diffs.length / 2)];
+    const TOL2 = 3 * 60 * 1000; // 3 minutos
+    const nearest = (target, list, get) => {
+      let best = null;
+      let bestD = Infinity;
+      for (const it of list) {
+        const d = Math.abs(get(it) - target);
+        if (d < bestD) {
+          best = it;
+          bestD = d;
+        }
+      }
+      return { best, d: bestD };
+    };
+    for (const p of leftoverPages) {
+      const { best: t, d } = nearest(p.createdTime + offset, leftoverTasks, (x) => x.createdAt);
+      if (!t || d > TOL2 || usedTasks.has(t.id)) continue;
+      const back = nearest(t.createdAt - offset, leftoverPages, (x) => x.createdTime);
+      if (back.best?.id !== p.id) continue;
+      pairs.push([p, t]);
+      usedPages.add(p.id);
+      usedTasks.add(t.id);
+    }
+  }
+
   return {
     pairs,
     newPages: pages.filter((p) => !usedPages.has(p.id)),
@@ -150,12 +196,15 @@ export async function runSync({
     paired: 0,
   };
 
-  /** Primera vez que se emparejan: gana Notion, salvo Mi día (gana el "sí"). */
+  /** Primera vez que se emparejan: gana lo más reciente; en Mi día gana el "sí". */
   const mergeFirstTime = (page, task) => {
-    const a = appN(task);
-    const A = normFields(a);
+    const A = normFields(canon(appN(task), page));
     const N = normFields(page);
-    const base = { ...N, myDay: N.myDay || A.myDay };
+    // Sin historial previo: gana lo editado más recientemente (fecha de última
+    // edición en Notion contra la de la última escritura en la app).
+    const appNewer =
+      Number.isFinite(task.updatedAt) && Number.isFinite(page.editedTime) && task.updatedAt > page.editedTime;
+    const base = appNewer ? { ...A, myDay: A.myDay || N.myDay } : { ...N, myDay: N.myDay || A.myDay };
     const toApp = {};
     const toNotion = {};
     for (const f of FIELDS) {
@@ -167,8 +216,7 @@ export async function runSync({
 
   /** Pareja ya conocida: se mira campo a campo qué cambió y dónde. */
   const mergeWithBase = (page, task, rawBase) => {
-    const a = appN(task);
-    const A = normFields(a);
+    const A = normFields(canon(appN(task), page));
     const N = normFields(page);
     const B = normFields(rawBase);
     const toApp = {};
@@ -245,6 +293,13 @@ export async function runSync({
     `Plan -> crear en app: ${ops.createInApp.length} · crear en Notion: ${ops.createInNotion.length} · ` +
       `borrar en app: ${ops.deleteInApp.length} · archivar en Notion: ${ops.archiveInNotion.length}`,
   );
+
+  const byField = (side) => {
+    const c = {};
+    for (const m of ops.merges) for (const f of Object.keys(m[side])) c[f] = (c[f] || 0) + 1;
+    return Object.entries(c).map(([f, n]) => `${f} ${n}`).join(', ') || 'ninguno';
+  };
+  log(`Detalle de campos -> Notion->app: ${byField('toApp')} · app->Notion: ${byField('toNotion')}`);
 
   // 4) Frenos de seguridad
   if (!allowBulk && deletes > maxDeletes) {

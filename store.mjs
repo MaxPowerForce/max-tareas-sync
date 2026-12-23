@@ -60,6 +60,7 @@ export function createFirestoreStore({ serviceAccount, uid }) {
           placeId: x.placeId ?? '',
           projectId: x.projectId ?? '',
           createdAt: x.createdAt?.toMillis?.() ?? 0,
+          updatedAt: d.updateTime?.toMillis?.() ?? null,
         };
       });
       const optionName = new Map();

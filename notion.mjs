@@ -23,6 +23,7 @@ export function parseTaskPage(page, props, schema, projectNames) {
   return {
     id: page.id,
     createdTime: Date.parse(page.created_time),
+    editedTime: Date.parse(page.last_edited_time),
     title: text(P[props.title]?.title),
     done: !!P[props.done]?.checkbox,
     important: schema.important ? !!P[props.important]?.checkbox : false,
